@@ -95,6 +95,28 @@ function formatSessionDateFull(dateStr: string) {
 
 // ─── Draft persistence ────────────────────────────────────────────────────────
 const DRAFT_KEY = "workout_draft_v1"
+// Wall-clock start of the current session, so the timer survives reloads,
+// screen locks and backgrounded tabs (where setInterval gets suspended)
+const START_KEY = "workout_started_at_v1"
+const START_MAX_AGE_MS = 6 * 60 * 60 * 1000
+
+function loadSavedStart(title: string): number | null {
+  try {
+    const raw = localStorage.getItem(START_KEY)
+    if (!raw) return null
+    const saved = JSON.parse(raw) as { startedAt: number; title: string }
+    if (saved.title !== title || Date.now() - saved.startedAt > START_MAX_AGE_MS) return null
+    return saved.startedAt
+  } catch {
+    return null
+  }
+}
+
+function saveStart(startedAt: number, title: string) {
+  try {
+    localStorage.setItem(START_KEY, JSON.stringify({ startedAt, title }))
+  } catch { /* ignore */ }
+}
 
 interface WorkoutDraft {
   workoutTitle: string
@@ -103,6 +125,7 @@ interface WorkoutDraft {
   currentExercise: number
   currentSet: number
   workoutTime: number
+  startedAt?: number
   savedAt: number
 }
 
@@ -123,6 +146,7 @@ function ActiveWorkoutContent() {
   // Store state
   const {
     isActive,
+    startTime: storeStartTime,
     title: storeTitle,
     exercises: storeExercises,
     startWorkout: startWorkoutStore,
@@ -144,7 +168,10 @@ function ActiveWorkoutContent() {
   const [currentSet, setCurrentSet] = useState(0)
   const [completedSets, setCompletedSets] = useState<CompletedSet[][]>([])
   const [showRestTimer, setShowRestTimer] = useState(false)
-  const [workoutTime, setWorkoutTime] = useState(0)
+  const [startedAt, setStartedAt] = useState<number | null>(null)
+  const [finishedAt, setFinishedAt] = useState<number | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+  const workoutTime = startedAt ? Math.max(0, Math.floor(((finishedAt ?? now) - startedAt) / 1000)) : 0
   const [weight, setWeight] = useState("")
   const [reps, setReps] = useState("")
   const [showSummary, setShowSummary] = useState(false)
@@ -165,8 +192,8 @@ function ActiveWorkoutContent() {
   const [draftData, setDraftData] = useState<WorkoutDraft | null>(null)
 
   // Always-fresh ref so event handlers never capture stale closure values
-  const latestRef = useRef({ workoutTitle, exercises, completedSets, currentExercise, currentSet, workoutTime, initialized })
-  latestRef.current = { workoutTitle, exercises, completedSets, currentExercise, currentSet, workoutTime, initialized }
+  const latestRef = useRef({ workoutTitle, exercises, completedSets, currentExercise, currentSet, workoutTime, startedAt, initialized })
+  latestRef.current = { workoutTitle, exercises, completedSets, currentExercise, currentSet, workoutTime, startedAt, initialized }
 
   // Check for a saved draft on first mount
   useEffect(() => {
@@ -194,6 +221,7 @@ function ActiveWorkoutContent() {
     try {
       const draft: WorkoutDraft = {
         workoutTitle, exercises, completedSets, currentExercise, currentSet, workoutTime,
+        startedAt: startedAt ?? undefined,
         savedAt: Date.now(),
       }
       localStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
@@ -203,11 +231,12 @@ function ActiveWorkoutContent() {
   // Also save when the tab is hidden (e.g. Chrome suspends it on mobile)
   useEffect(() => {
     const save = () => {
-      const { workoutTitle, exercises, completedSets, currentExercise, currentSet, workoutTime, initialized } = latestRef.current
+      const { workoutTitle, exercises, completedSets, currentExercise, currentSet, workoutTime, startedAt, initialized } = latestRef.current
       if (!initialized || !completedSets.some((s) => s.length > 0)) return
       try {
         localStorage.setItem(DRAFT_KEY, JSON.stringify({
           workoutTitle, exercises, completedSets, currentExercise, currentSet, workoutTime,
+          startedAt: startedAt ?? undefined,
           savedAt: Date.now(),
         }))
       } catch { /* ignore */ }
@@ -221,9 +250,11 @@ function ActiveWorkoutContent() {
     if (initialized) return
     if (draftPending) return  // wait until user decides on the draft
 
+    let title: string
     if (template && workoutTemplates[template]) {
       // Load from template
       const templateData = workoutTemplates[template]
+      title = templateData.title
       setWorkoutTitle(templateData.title)
       setExercises(templateData.exercises)
       setCompletedSets(templateData.exercises.map(() => []))
@@ -232,6 +263,7 @@ function ActiveWorkoutContent() {
       }
     } else if (isActive && storeExercises.length > 0) {
       // Load from store (custom workout)
+      title = storeTitle
       setWorkoutTitle(storeTitle)
       setExercises(storeExercises.map((ex) => ({
         name: ex.name,
@@ -244,26 +276,45 @@ function ActiveWorkoutContent() {
       setWeight("0")
     } else if (isActive) {
       // Empty workout from store
-      setWorkoutTitle(storeTitle || "Custom Workout")
+      title = storeTitle || "Custom Workout"
+      setWorkoutTitle(title)
       setExercises([])
       setCompletedSets([])
     } else {
       // No workout started - allow starting empty
-      setWorkoutTitle("Custom Workout")
+      title = "Custom Workout"
+      setWorkoutTitle(title)
       setExercises([])
       setCompletedSets([])
     }
 
-    setInitialized(true)
-  }, [template, isActive, storeTitle, storeExercises, initialized, draftPending])
+    // Start the clock: prefer the store's start time, then a saved start for
+    // this same workout (page was reloaded), otherwise start now
+    const start = (isActive && storeStartTime ? new Date(storeStartTime).getTime() : null)
+      ?? loadSavedStart(title)
+      ?? Date.now()
+    setStartedAt(start)
+    saveStart(start, title)
+    setNow(Date.now())
 
-  // Workout timer
+    setInitialized(true)
+  }, [template, isActive, storeStartTime, storeTitle, storeExercises, initialized, draftPending])
+
+  // Workout timer — elapsed time is derived from the start timestamp, so it
+  // stays correct even if the interval is throttled while the phone is locked
   useEffect(() => {
-    const interval = setInterval(() => {
-      setWorkoutTime((t) => t + 1)
-    }, 1000)
-    return () => clearInterval(interval)
-  }, [])
+    if (!startedAt || finishedAt) return
+    const tick = () => setNow(Date.now())
+    const interval = setInterval(tick, 1000)
+    const onVisible = () => { if (document.visibilityState === "visible") tick() }
+    document.addEventListener("visibilitychange", onVisible)
+    window.addEventListener("focus", tick)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener("visibilitychange", onVisible)
+      window.removeEventListener("focus", tick)
+    }
+  }, [startedAt, finishedAt])
 
   // Derive the current exercise name — used as the effect dependency so the fetch
   // fires both when the user switches exercise AND when exercises first load
@@ -296,9 +347,11 @@ function ActiveWorkoutContent() {
   }, [currentExerciseName])
 
   const formatTime = (seconds: number) => {
-    const mins = Math.floor(seconds / 60)
+    const hrs = Math.floor(seconds / 3600)
+    const mins = Math.floor((seconds % 3600) / 60)
     const secs = seconds % 60
-    return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`
+    const mmss = `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`
+    return hrs > 0 ? `${hrs}:${mmss}` : mmss
   }
 
   const exercise = exercises[currentExercise]
@@ -468,7 +521,11 @@ function ActiveWorkoutContent() {
     setCompletedSets(draftData.completedSets)
     setCurrentExercise(draftData.currentExercise)
     setCurrentSet(draftData.currentSet)
-    setWorkoutTime(draftData.workoutTime)
+    // Older drafts only stored elapsed seconds; derive a start time from them
+    const start = draftData.startedAt ?? Date.now() - draftData.workoutTime * 1000
+    setStartedAt(start)
+    saveStart(start, draftData.workoutTitle)
+    setNow(Date.now())
     setDraftPending(false)
     setDraftData(null)
     setInitialized(true)
@@ -476,6 +533,7 @@ function ActiveWorkoutContent() {
 
   const handleDiscardDraft = () => {
     localStorage.removeItem(DRAFT_KEY)
+    localStorage.removeItem(START_KEY)
     setDraftPending(false)
     setDraftData(null)
     // initialized is still false — the init effect will fire on next render
@@ -485,6 +543,11 @@ function ActiveWorkoutContent() {
 
   const handleFinishWorkout = async () => {
     localStorage.removeItem(DRAFT_KEY) // clear draft on successful finish
+    localStorage.removeItem(START_KEY)
+    // Stop the clock at the moment Finish was pressed
+    const endedAt = Date.now()
+    setFinishedAt(endedAt)
+    const durationSeconds = startedAt ? Math.max(0, Math.floor((endedAt - startedAt) / 1000)) : 0
     // Don't save if no sets completed
     if (completedSetsCount === 0) {
       resetStore()
@@ -498,7 +561,7 @@ function ActiveWorkoutContent() {
       const workoutData = {
         workout_type: "strength" as const,
         title: workoutTitle,
-        duration_minutes: Math.round(workoutTime / 60),
+        duration_minutes: Math.round(durationSeconds / 60),
         date: workoutDate || undefined,
         notes: personalRecords.length > 0 ? `PRs achieved: ${personalRecords.join(", ")}` : undefined,
         exercises: exercises
